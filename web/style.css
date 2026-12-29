@@ -1116,3 +1116,153 @@ a.about-url:hover {
   font-size: 11px;
   overflow-wrap: anywhere;
 }
+
+.panel-title-main {
+  margin-right: auto;
+  min-width: 0;
+}
+.compact-segs .opt {
+  padding: 4px 9px;
+  font-size: 12px;
+}
+.queue-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.queue-drawer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 12px;
+  max-height: 128px;
+  overflow: auto;
+  border-top: 1px solid var(--line-2);
+  background: var(--card-2);
+}
+.queue-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--card);
+  color: var(--fg-2);
+  font-size: 11px;
+}
+.queue-chip-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.queue-chip-remove {
+  border: 0;
+  background: none;
+  color: var(--muted);
+  padding: 0 1px;
+  cursor: pointer;
+  line-height: 1;
+}
+.queue-chip-remove:hover {
+  color: var(--red);
+}
+.model-item,
+.group-item {
+  border-bottom: 1px solid var(--line-2);
+}
+.model-item:last-child,
+.group-item:last-child {
+  border-bottom: 0;
+}
+.model-item .model-row,
+.group-item .group-row {
+  border-bottom: 0;
+}
+.model-check-label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+.group-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+}
+.group-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  flex: none;
+}
+.mini-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 7px;
+  min-height: 24px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.mini-button.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.account-drawer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 6px 12px 10px 36px;
+  background: var(--card-2);
+}
+.group-item .account-drawer {
+  padding-left: 12px;
+}
+.account-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--card);
+  color: var(--fg);
+  font-size: 11px;
+  cursor: pointer;
+}
+.account-chip:hover {
+  background: var(--pill-hover);
+}
+.account-chip.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.account-chip.action {
+  color: var(--muted);
+}
+.account-chip small {
+  color: var(--muted);
+  font-size: 10px;
+}
+.result-summary-wrap {
+  display: flex;
+  align-items: center;
+}
+.result-summary-wrap > .result-summary {
+  flex: 1;
+  min-width: 0;
+}
+.result-cancel-btn {
+  flex: none;
+  margin-right: 10px;
+}

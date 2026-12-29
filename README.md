@@ -1,6 +1,17 @@
-# Magpie Fingerprint
+# Magpie Fingerprint (Fork)
 
-[简体中文](README.zh-CN.md) · [Magpie](https://github.com/yetone/magpie) · [lm-detector](https://github.com/Ikaleio/lm-detector)
+[简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Upstream](https://github.com/KaranocaVe/magpie-fingerprint) · [Magpie](https://github.com/yetone/magpie) · [lm-detector](https://github.com/Ikaleio/lm-detector)
+
+> Forked from [`KaranocaVe/magpie-fingerprint`](https://github.com/KaranocaVe/magpie-fingerprint) (`v0.2.13`) on branch `feat/groups-accounts-retry`. Preserves the upstream Magpie-native UI and core verification pipeline while adding routing groups, per-account and remote-Magpie direct account pinning, insufficient-sample auto-retry, per-target cancel, higher concurrency, and a collapsible selection queue.
+
+## Changes in This Fork
+
+- **Routing groups (local & remote)**: Reads local `providers.json` routing groups (resolving `:effort` suffixes, nested `group/*`, wildcards, and disabled providers) alongside remote routing groups (`<peer>/group/*`). Adds a Models / Groups switcher with `+ Members`, `+ All accts`, and `+ Group` actions; explicit group probes (`isGroup: true`) record actual routed provider/model/account without false mismatch errors, while keeping upstream's stale-catalog guard for regular model targets.
+- **Per-account testing & direct `remote-magpie` pinning**: Merges `/v1/magpie/quotas?kept=1`, `/v1/magpie/accounts`, and enabled accounts from configured `remote-magpie` peers (filtering `on === false`). Each model and group row includes an expandable account picker (`N accts ▾`) to test a single account or all accounts in one batch. Pinned `remote-magpie` accounts route directly from the local loopback proxy to the remote peer (stripping `<peer>/` and sending `X-Magpie-Account`), keeping peer keys server-side and redacted.
+- **Higher concurrency & cross-provider interleaving**: Raises batch target limit from 24 to 96 and model parallelism from 1–3 to 1–32 (default 4), with round-robin cross-provider worker scheduling so one slow provider never blocks all parallel slots.
+- **Auto-retry for insufficient/failed samples**: Adds `maxRetries` (0–3) in Run settings to automatically retry only failed, truncated, or under-counted challenge rounds while keeping the best sample, plus a one-click **Retry incomplete** action on finished batches.
+- **Per-target manual cancellation**: Adds `POST /api/jobs/:id/targets/:targetId/cancel` and a per-row stop button in the UI, immediately aborting the underlying upstream SSE stream on cancel.
+- **Collapsible selected queue drawer**: Adds a compact, collapsed-by-default **Selected N ▾** queue drawer inside the selection panel to inspect or remove queued `(model, account)` targets cleanly.
 
 Investigate suspected model substitution directly in Magpie. Compare numeric
 response fingerprints across providers or repeat a run after a service changes.
@@ -30,7 +41,7 @@ Install this repository from **Plugins**, or use the CLI. Requires a current
 Magpie release with `page.service` support and Bun 1.4.2+:
 
 ```sh
-magpie plugin add github:KaranocaVe/magpie-fingerprint
+magpie plugin add github:huige233/magpie-fingerprint#feat/groups-accounts-retry
 ```
 
 Open **Fingerprint** in the sidebar, or choose **Fingerprint** from a provider's menu.

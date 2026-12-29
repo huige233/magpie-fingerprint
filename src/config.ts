@@ -1,6 +1,6 @@
 import { magpie } from '../package.json';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 export const DEFAULT_PORT = magpie.page.service.port;
 export interface Options {
   autoCheckBank?: boolean;
@@ -8,6 +8,7 @@ export interface Options {
   gateway?: string;
   apiKey?: string;
   dataDir?: string;
+  configDir?: string;
   bankSource?: string;
   demo?: boolean;
   uiDir?: string;
@@ -37,15 +38,23 @@ export function options(
     throw new Error('autoCheckBank must be true or false.');
   const port = input.port ?? Number(process.env.MAGPIE_FINGERPRINT_PORT || DEFAULT_PORT);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid service port.');
+  const defaultMagpieConfig =
+    process.env.MAGPIE_CONFIG_DIR ||
+    join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'magpie');
+  const dataDir =
+    input.dataDir ||
+    process.env.MAGPIE_FINGERPRINT_DATA_DIR ||
+    join(defaultMagpieConfig, 'fingerprint');
+  const configDir =
+    input.configDir ||
+    (input.dataDir ? dirname(dataDir) : defaultMagpieConfig);
   return {
     port,
     autoCheckBank: input.autoCheckBank ?? magpie.options.autoCheckBank,
     gateway,
     apiKey: input.apiKey || process.env.MAGPIE_FINGERPRINT_API_KEY || '',
-    dataDir:
-      input.dataDir ||
-      process.env.MAGPIE_FINGERPRINT_DATA_DIR ||
-      join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'magpie', 'fingerprint'),
+    dataDir,
+    configDir,
     bankSource: input.bankSource || process.env.MAGPIE_FINGERPRINT_BANK_SOURCE,
     demo: input.demo ?? false,
     uiDir: input.uiDir,

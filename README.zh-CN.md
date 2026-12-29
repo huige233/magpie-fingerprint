@@ -1,6 +1,17 @@
-# Magpie Fingerprint
+# Magpie Fingerprint (Fork)
 
-[English](README.md) · [Magpie](https://github.com/yetone/magpie) · [lm-detector](https://github.com/Ikaleio/lm-detector)
+[English](README.md) · [改动记录](CHANGELOG.md) · [上游仓库](https://github.com/KaranocaVe/magpie-fingerprint) · [Magpie](https://github.com/yetone/magpie) · [lm-detector](https://github.com/Ikaleio/lm-detector)
+
+> 本仓库基于 [`KaranocaVe/magpie-fingerprint`](https://github.com/KaranocaVe/magpie-fingerprint) (`v0.2.13`) Fork 并扩展，开发分支为 `feat/groups-accounts-retry`，保留上游原生 Magpie UI 与核心检测能力，同时新增路由组检测、单账号/远端账号直连指定、样本不足自动重测、单目标取消与可折叠队列等能力。
+
+## 本 Fork 改动内容
+
+- **路由组检测（本地 & 远端）**：读取 Magpie 本地 `providers.json` 中的路由组配置（支持 `:effort` 成员后缀、嵌套 `group/*`、通配符和停用状态）以及远端 Magpie 暴露的路由组（如 `<peer>/group/*`）。左侧面板支持在「模型 / 路由组」间切换，提供 `+ 选成员`、`+ 全账号`、`+ 直测组` 快捷操作；直测路由组时按组模式记录实际命中的渠道、模型与账号，不再误报 mismatch。
+- **单账号 / 全账号独立检测 & 远端账号直连**：聚合本地 `/v1/magpie/quotas?kept=1`、`/v1/magpie/accounts` 与已配置 `remote-magpie` 节点的 `/v1/magpie/accounts`（自动过滤已禁用账号）。每个模型和路由组行可展开 `N号 ▾` 单独勾选任意账号或一键全选；当目标固定到 `remote-magpie` 远端账号时，本地代理自动直连远端 Magpie 节点、剥离 `<peer>/` 前缀并携带 `X-Magpie-Account`（绕过本地网关不透传远端账号头导致的 404），密钥仅在服务端使用并统一脱敏。
+- **高并发与跨渠道交错调度**：单批最多支持 96 个目标，模型并行数扩展至 1–32（默认 4）；执行队列按提供商轮询交错调度，避免单一慢渠道阻塞全部并发槽位。
+- **样本不足自动重测 & 异常项一键重测**：运行设置新增「样本不足自动重测」（0–3 次），仅对失败、截断或数字数量不足的单个挑战轮次自动重跑并保留最优样本；任务结束后支持一键「重测异常项」。
+- **单目标手动取消与即时断流**：新增 `POST /api/jobs/:id/targets/:targetId/cancel` 及结果行单目标停止按钮；取消整批或单个目标时立即中止上游 SSE 流。
+- **可折叠已选队列 UI**：在模型选择面板顶部新增默认折叠的「已选择 N ▾」队列抽屉，随时展开查看或逐项移除待测目标。
 
 在 Magpie 内检查疑似模型替换：比较不同渠道的同名模型，或在服务变化后重新采样。复用已有登录与网关配置，基于 `lmfpd-sdk` 的数字指纹展示参考库中的相近候选，为核查保留证据。候选排名不能单独证明模型身份。
 
@@ -22,7 +33,7 @@
 在 Magpie 的 **Plugins** 中安装此 GitHub 仓库，也可执行：
 
 ```sh
-magpie plugin add github:KaranocaVe/magpie-fingerprint
+magpie plugin add github:huige233/magpie-fingerprint#feat/groups-accounts-retry
 ```
 
 需要支持 `page.service` 的当前 Magpie 版本和 Bun 1.4.2+。启用后，从侧栏「模型指纹」或 provider 菜单「检测指纹」进入。点击开始会为每个模型发送三条采样请求，消耗对应通道的额度。

@@ -21,7 +21,16 @@ import {
   Trash,
   WarningCircle,
 } from '@phosphor-icons/react';
-import type { BankCheckResponse, Bootstrap, Job, RunRequest, TargetResult } from '../src/types';
+import type {
+  Account,
+  BankCheckResponse,
+  Bootstrap,
+  Job,
+  RoutingGroup,
+  RunRequest,
+  Target,
+  TargetResult,
+} from '../src/types';
 import { parseRequestHeaders } from '../src/request-headers';
 import { headerPresets, presetHeaderText } from '../src/header-presets';
 import { embedded, subscribeTheme } from './magpie';
@@ -212,6 +221,9 @@ const en: Text = {
 };
 
 const terminal = (state: string) => !['queued', 'running'].includes(state);
+const targetKey = (target: Target) =>
+  `${target.model}\0${target.account ?? ''}\0${target.effort ?? ''}`;
+const MAX_TARGETS = 96;
 const integerInRange = (value: unknown, min: number, max: number) =>
   Number.isInteger(Number(value)) && Number(value) >= min && Number(value) <= max;
 const stateLabel = (t: Text, state: string) =>
@@ -262,7 +274,10 @@ function App() {
   const [history, setHistory] = useState<Job[]>([]);
   const [query, setQuery] = useState('');
   const [provider, setProvider] = useState(() => window.__FINGERPRINT__?.initialProvider || 'all');
-  const [selected, setSelected] = useState<string[]>([]);
+  const [catalogView, setCatalogView] = useState<'models' | 'groups'>('models');
+  const [selected, setSelected] = useState<Target[]>([]);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [openAccounts, setOpenAccounts] = useState<Record<string, boolean>>({});
   const [account, setAccount] = useState('');
   const [headerText, setHeaderText] = useState('');
   const [headerPresetId, setHeaderPresetId] = useState('');
@@ -282,14 +297,16 @@ function App() {
     targetParallel: string;
     sampleParallel: string;
     deadlineSeconds: string;
+    maxRetries: string;
   }>({
     api: 'auto',
     effort: '',
     serviceTier: 'default',
     strict: false,
-    targetParallel: '2',
+    targetParallel: '4',
     sampleParallel: '3',
     deadlineSeconds: '300',
+    maxRetries: '0',
   });
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -305,9 +322,10 @@ function App() {
   const bankCheckTimer = useRef<number>(undefined);
   const pageMounted = useRef(false);
   const configValid =
-    integerInRange(config.targetParallel, 1, 3) &&
+    integerInRange(config.targetParallel, 1, 32) &&
     integerInRange(config.sampleParallel, 1, 3) &&
-    integerInRange(config.deadlineSeconds, 10, 900);
+    integerInRange(config.deadlineSeconds, 10, 900) &&
+    integerInRange(config.maxRetries, 0, 3);
   useEffect(() => {
     const media = matchMedia('(prefers-color-scheme: dark)');
     const paint = () => {
@@ -399,8 +417,11 @@ function App() {
       setHistory(b.jobs || []);
       setJob((current) => current || b.jobs.find((j) => !terminal(j.state)) || null);
       if (b.gateway.reachable) {
-        const ids = new Set(b.models.map((m) => m.id));
-        setSelected((selection) => selection.filter((id) => ids.has(id)));
+        const modelIds = new Set(b.models.map((m) => m.id));
+        const groupIds = new Set((b.groups || []).filter((g) => g.served).map((g) => g.modelId));
+        setSelected((selection) =>
+          selection.filter((item) => (item.isGroup ? groupIds.has(item.model) : modelIds.has(item.model))),
+        );
         setProvider((current) => (b.models.some((m) => m.provider === current) ? current : 'all'));
       }
       setError(b.gateway.error || '');
@@ -461,6 +482,17 @@ function App() {
     return () => controller.abort();
   }, [job?.id]);
   const models = boot?.models || [];
+  const groups = boot?.groups || [];
+  const allAccounts = boot?.accounts || [];
+  const accountsByProvider = useMemo(() => {
+    const map = new Map<string, Account[]>();
+    for (const acc of allAccounts) {
+      const list = map.get(acc.provider);
+      if (list) list.push(acc);
+      else map.set(acc.provider, [acc]);
+    }
+    return map;
+  }, [allAccounts]);
   const providers = useMemo(
     () => ['all', ...Array.from(new Set(models.map((m) => m.provider)))],
     [models],
@@ -475,40 +507,93 @@ function App() {
       ),
     [models, search, provider],
   );
-  const selectedIds = useMemo(() => new Set(selected), [selected]);
-  const selectedModels = useMemo(
-    () => models.filter((m) => selectedIds.has(m.id)),
-    [models, selectedIds],
+  const filteredGroups = useMemo(
+    () =>
+      groups.filter(
+        (g) =>
+          (provider === 'all' || g.provider === provider || g.kind === 'local') &&
+          `${g.name} ${g.modelId} ${g.members.map((m) => m.modelId).join(' ')}`
+            .toLowerCase()
+            .includes(search),
+      ),
+    [groups, search, provider],
   );
+  const selectedKeys = useMemo(() => new Set(selected.map(targetKey)), [selected]);
+  const selectedModelIds = useMemo(
+    () => new Set(selected.filter((item) => !item.account).map((item) => item.model)),
+    [selected],
+  );
+  const selectedModels = useMemo(() => {
+    const ids = new Set(selected.map((item) => item.model));
+    return models.filter((m) => ids.has(m.id));
+  }, [models, selected]);
   const effortChoices =
     selectedModels[0]?.efforts.filter((effort) =>
       selectedModels.every((model) => model.efforts.includes(effort)),
     ) || [];
   const effort = effortChoices.includes(config.effort) ? config.effort : '';
   const estimate = selected.length * 3;
-  const toggle = (id: string) =>
-    setSelected((s) =>
-      s.includes(id) ? s.filter((x) => x !== id) : s.length < 24 ? [...s, id] : s,
-    );
+  const toggleTarget = (item: Target) => {
+    const key = targetKey(item);
+    setSelected((prev) => {
+      if (prev.some((x) => targetKey(x) === key)) {
+        return prev.filter((x) => targetKey(x) !== key);
+      }
+      if (prev.length >= MAX_TARGETS) return prev;
+      return [...prev, item];
+    });
+  };
+  const addTargets = (items: Target[]) => {
+    setSelected((prev) => {
+      const next = [...prev];
+      const existing = new Set(next.map(targetKey));
+      for (const item of items) {
+        if (next.length >= MAX_TARGETS) break;
+        const key = targetKey(item);
+        if (existing.has(key)) continue;
+        existing.add(key);
+        next.push(item);
+      }
+      return next;
+    });
+  };
+  const removeTarget = (key: string) =>
+    setSelected((prev) => prev.filter((x) => targetKey(x) !== key));
+  const toggleAccountsOpen = (id: string) =>
+    setOpenAccounts((prev) => ({ ...prev, [id]: !prev[id] }));
   const setField = <K extends keyof typeof config>(key: K, value: (typeof config)[K]) =>
     setConfig((current) => ({ ...current, [key]: value }));
-  const start = async () => {
-    if (!selected.length || !configValid || starting || headerConfig.error) return;
-    if (account && new Set(selectedModels.map((m) => m.provider)).size > 1) {
+  const launchTargets = async (targetsToRun: Target[]) => {
+    if (!targetsToRun.length || !configValid || starting || headerConfig.error) return;
+    const unpinnedProviders = new Set(
+      targetsToRun
+        .filter((item) => !item.account)
+        .map((item) => item.model.split('/')[0]),
+    );
+    if (account && unpinnedProviders.size > 1) {
       setError(
         localize(
           t,
-          '固定账号时请只选择同一提供商的模型。',
-          '固定帳號時請只選擇同一提供者的模型。',
-          'Select models from one provider when pinning an account.',
+          '使用全局固定账号时请只选择同一提供商的模型，或直接在模型/路由组行展开单独指定账号。',
+          '使用全域固定帳號時請只選擇同一提供者的模型，或直接在模型/路由組列展開單獨指定帳號。',
+          'Select one provider for a global account pin, or expand accounts on each model/group row.',
         ),
       );
       return;
     }
     setStarting(true);
     setError('');
+    const maxRetries = Number(config.maxRetries) || 0;
     const cfg: RunRequest = {
-      targets: selected.map((model) => ({ model, ...(account ? { account } : {}) })),
+      targets: targetsToRun.map((item) => ({
+        model: item.model,
+        ...(item.account ? { account: item.account } : account ? { account } : {}),
+        ...(item.accountName ? { accountName: item.accountName } : {}),
+        ...(item.isGroup ? { isGroup: true } : {}),
+        ...(item.effort ? { effort: item.effort } : {}),
+        ...(item.remotePeer ? { remotePeer: item.remotePeer } : {}),
+        ...(item.remoteDirect ? { remoteDirect: true } : {}),
+      })),
       api: config.api,
       effort,
       serviceTier: config.serviceTier,
@@ -516,6 +601,7 @@ function App() {
       targetParallel: Number(config.targetParallel),
       sampleParallel: Number(config.sampleParallel),
       deadlineSeconds: Number(config.deadlineSeconds),
+      ...(maxRetries > 0 ? { maxRetries } : {}),
       ...(Object.keys(headerConfig.headers).length ? { headers: headerConfig.headers } : {}),
     };
     try {
@@ -532,6 +618,7 @@ function App() {
       setStarting(false);
     }
   };
+  const start = () => launchTargets(selected);
   const cancel = async (id: string) => {
     try {
       const x = await api<Job>(`api/jobs/${id}/cancel`, { method: 'POST' });
@@ -540,6 +627,30 @@ function App() {
     } catch (e) {
       setError(String(e));
     }
+  };
+  const cancelTarget = async (jobId: string, targetId: string) => {
+    try {
+      const x = await api<Job>(`api/jobs/${jobId}/targets/${targetId}/cancel`, { method: 'POST' });
+      setJob((current) => (current?.id === jobId ? x : current));
+      setHistory((list) => list.map((item) => (item.id === jobId ? x : item)));
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+  const retryFailedFromJob = (sourceJob: Job) => {
+    const failedTargets = sourceJob.results
+      .filter(
+        (r) =>
+          r.state === 'failed' ||
+          r.state === 'cancelled' ||
+          r.analysis?.decision === 'partial' ||
+          r.analysis?.decision === 'unscorable',
+      )
+      .map((r) => r.target);
+    if (!failedTargets.length) return;
+    setSelected(failedTargets);
+    setSection('detect');
+    void launchTargets(failedTargets);
   };
   const download = async (id: string) => {
     try {
@@ -699,6 +810,8 @@ function App() {
             history={history}
             t={t}
             onCancel={cancel}
+            onCancelTarget={cancelTarget}
+            onRetryFailed={retryFailedFromJob}
             onDownload={download}
             onDelete={deleteJob}
           />
@@ -782,30 +895,95 @@ function App() {
             <div className="workspace-grid">
               <section className="list panel models-panel">
                 <div className="panel-title">
-                  <div>
-                    <h2>
-                      {localize(t, '选择模型', '選擇模型', 'Models')}{' '}
-                      <span className="section-count">{models.length}</span>
-                    </h2>
+                  <div className="panel-title-main">
+                    {groups.length > 0 ? (
+                      <div className="segs compact-segs" role="tablist">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={catalogView === 'models'}
+                          className={`opt ${catalogView === 'models' ? 'on' : ''}`}
+                          onClick={() => setCatalogView('models')}
+                        >
+                          {localize(t, '模型', '模型', 'Models')}
+                          <span className="tab-count">{models.length}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={catalogView === 'groups'}
+                          className={`opt ${catalogView === 'groups' ? 'on' : ''}`}
+                          onClick={() => setCatalogView('groups')}
+                        >
+                          {localize(t, '路由组', '路由組', 'Groups')}
+                          <span className="tab-count">{groups.length}</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <h2>
+                        {localize(t, '选择模型', '選擇模型', 'Models')}{' '}
+                        <span className="section-count">{models.length}</span>
+                      </h2>
+                    )}
                   </div>
-                  <span className="selection-count" aria-live="polite">
-                    {t.locale === 'en'
-                      ? `${selected.length} ${t.selected}`
-                      : `${t.selected} ${selected.length}`}
-                  </span>
+                  <button
+                    type="button"
+                    className="text ghost-button queue-toggle"
+                    aria-expanded={queueOpen}
+                    onClick={() => setQueueOpen((open) => !open)}
+                    disabled={!selected.length}
+                  >
+                    <span>
+                      {t.locale === 'en'
+                        ? `${selected.length} ${t.selected}`
+                        : `${t.selected} ${selected.length}`}
+                    </span>
+                    <CaretDown size={13} className={queueOpen ? 'rotate' : ''} />
+                  </button>
                   <button
                     className="text ghost-button"
-                    onClick={() => setSelected([])}
+                    onClick={() => {
+                      setSelected([]);
+                      setQueueOpen(false);
+                    }}
                     disabled={!selected.length}
                   >
                     {t.clear}
                   </button>
                 </div>
+                {queueOpen && selected.length > 0 && (
+                  <div className="queue-drawer" aria-label={localize(t, '已选队列', '已選佇列', 'Selected queue')}>
+                    {selected.map((item) => {
+                      const key = targetKey(item);
+                      return (
+                        <span className="queue-chip" key={key}>
+                          <span className="queue-chip-label">
+                            {item.model}
+                            {item.account ? ` · ${item.accountName || item.account}` : ''}
+                            {item.effort ? `:${item.effort}` : ''}
+                          </span>
+                          <button
+                            type="button"
+                            className="queue-chip-remove"
+                            aria-label={`${localize(t, '移除', '移除', 'Remove')} ${item.model}`}
+                            onClick={() => removeTarget(key)}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
                 <div className="filter-row">
                   <div className="search">
                     <MagnifyingGlass size={17} />
                     <input
-                      placeholder={t.search}
+                      placeholder={
+                        catalogView === 'groups'
+                          ? localize(t, '搜索路由组或成员', '搜尋路由組或成員', 'Search groups or members')
+                          : t.search
+                      }
                       aria-label={t.search}
                       value={query}
                       onChange={(e) => setQuery(e.target.value)}
@@ -822,28 +1000,290 @@ function App() {
                   />
                 </div>
                 <div className="model-list">
-                  {filtered.length ? (
-                    filtered.map((m) => (
-                      <label
-                        className={`row model model-row ${selectedIds.has(m.id) ? 'selected' : ''}`}
-                        key={m.id}
-                      >
-                        <input
-                          type="checkbox"
-                          aria-label={`${m.name} · ${m.id}`}
-                          checked={selectedIds.has(m.id)}
-                          disabled={selected.length >= 24 && !selectedIds.has(m.id)}
-                          onChange={() => toggle(m.id)}
-                        />
-                        <span className="who model-name">
-                          <strong className="name">{m.name}</strong>
-                          {m.id !== m.name && <small className="sub">{m.id}</small>}
-                        </span>
-                        <span className="model-endpoint">
-                          {m.nativeEndpoints?.[0]?.replace('/v1/', '') || 'chat'}
-                        </span>
-                      </label>
-                    ))
+                  {catalogView === 'groups' ? (
+                    filteredGroups.length ? (
+                      filteredGroups.map((g: RoutingGroup) => {
+                        const directTarget: Target = { model: g.modelId, isGroup: true };
+                        const directKey = targetKey(directTarget);
+                        const directSelected = selectedKeys.has(directKey);
+                        const activeMembers = g.members.filter((m) => m.served);
+                        const memberTargets: Target[] = activeMembers.map((m) => ({
+                          model: m.modelId,
+                          ...(m.isGroup ? { isGroup: true } : {}),
+                          ...(m.effort ? { effort: m.effort } : {}),
+                        }));
+                        const expandedAccountTargets: Target[] =
+                          g.kind === 'remote'
+                            ? g.accounts.map((acc) => ({
+                                model: g.modelId,
+                                isGroup: true,
+                                account: acc.id,
+                                accountName: acc.name,
+                                ...(acc.remotePeer ? { remotePeer: acc.remotePeer } : {}),
+                                ...(acc.remoteDirect ? { remoteDirect: true } : {}),
+                              }))
+                            : activeMembers.flatMap((m) =>
+                                m.accounts.length
+                                  ? m.accounts.map((acc) => ({
+                                      model: m.modelId,
+                                      ...(m.isGroup ? { isGroup: true } : {}),
+                                      ...(m.effort ? { effort: m.effort } : {}),
+                                      account: acc.id,
+                                      accountName: acc.name,
+                                      ...(acc.remotePeer ? { remotePeer: acc.remotePeer } : {}),
+                                      ...(acc.remoteDirect ? { remoteDirect: true } : {}),
+                                    }))
+                                  : [
+                                      {
+                                        model: m.modelId,
+                                        ...(m.isGroup ? { isGroup: true } : {}),
+                                        ...(m.effort ? { effort: m.effort } : {}),
+                                      },
+                                    ],
+                              );
+                        const groupAccounts =
+                          g.kind === 'remote'
+                            ? g.accounts
+                            : activeMembers.flatMap((m) =>
+                                m.accounts.map((acc) => ({
+                                  acc,
+                                  target: {
+                                    model: m.modelId,
+                                    ...(m.isGroup ? { isGroup: true } : {}),
+                                    ...(m.effort ? { effort: m.effort } : {}),
+                                    account: acc.id,
+                                    accountName: acc.name,
+                                    ...(acc.remotePeer ? { remotePeer: acc.remotePeer } : {}),
+                                    ...(acc.remoteDirect ? { remoteDirect: true } : {}),
+                                  } as Target,
+                                })),
+                              );
+                        const accountCount =
+                          g.kind === 'remote' ? g.accounts.length : groupAccounts.length;
+                        const isOpen = !!openAccounts[`group:${g.modelId}`];
+                        return (
+                          <div className="group-item" key={g.modelId}>
+                            <div className={`row group-row ${directSelected ? 'selected' : ''}`}>
+                              <div className="who model-name">
+                                <strong className="name">{g.name}</strong>
+                                <small className="sub">
+                                  {g.modelId} ·{' '}
+                                  {g.kind === 'local'
+                                    ? localize(
+                                        t,
+                                        `${g.activeMemberCount}/${g.totalMemberCount} 可用成员`,
+                                        `${g.activeMemberCount}/${g.totalMemberCount} 可用成員`,
+                                        `${g.activeMemberCount}/${g.totalMemberCount} active`,
+                                      )
+                                    : localize(
+                                        t,
+                                        `远端路由组${g.accounts.length ? ` · ${g.accounts.length} 账号` : ''}`,
+                                        `遠端路由組${g.accounts.length ? ` · ${g.accounts.length} 帳號` : ''}`,
+                                        `Remote group${g.accounts.length ? ` · ${g.accounts.length} accts` : ''}`,
+                                      )}
+                                </small>
+                              </div>
+                              <div className="group-actions">
+                                {g.kind === 'local' && memberTargets.length > 0 && (
+                                  <button
+                                    type="button"
+                                    className="ghost-button mini-button"
+                                    onClick={() => addTargets(memberTargets)}
+                                  >
+                                    {localize(t, '+ 选成员', '+ 選成員', '+ Members')}
+                                  </button>
+                                )}
+                                {expandedAccountTargets.length > 1 && (
+                                  <button
+                                    type="button"
+                                    className="ghost-button mini-button"
+                                    onClick={() => addTargets(expandedAccountTargets)}
+                                  >
+                                    {localize(t, '+ 全账号', '+ 全帳號', '+ All accts')}
+                                  </button>
+                                )}
+                                {g.served && (
+                                  <button
+                                    type="button"
+                                    className={`ghost-button mini-button ${directSelected ? 'active' : ''}`}
+                                    onClick={() => toggleTarget(directTarget)}
+                                  >
+                                    {directSelected
+                                      ? localize(t, '已选组入口', '已選組入口', 'Group added')
+                                      : localize(t, '+ 直测组', '+ 直測組', '+ Group')}
+                                  </button>
+                                )}
+                                {accountCount > 0 && (
+                                  <button
+                                    type="button"
+                                    className="ghost-button mini-button"
+                                    aria-expanded={isOpen}
+                                    onClick={() => toggleAccountsOpen(`group:${g.modelId}`)}
+                                  >
+                                    {accountCount}
+                                    {localize(t, '号', '號', ' accts')}{' '}
+                                    <CaretDown size={11} className={isOpen ? 'rotate' : ''} />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            {isOpen && accountCount > 0 && (
+                              <div className="account-drawer">
+                                {g.kind === 'remote'
+                                  ? g.accounts.map((acc) => {
+                                      const target: Target = {
+                                        model: g.modelId,
+                                        isGroup: true,
+                                        account: acc.id,
+                                        accountName: acc.name,
+                                        ...(acc.remotePeer ? { remotePeer: acc.remotePeer } : {}),
+                                        ...(acc.remoteDirect ? { remoteDirect: true } : {}),
+                                      };
+                                      const on = selectedKeys.has(targetKey(target));
+                                      return (
+                                        <button
+                                          type="button"
+                                          key={`${acc.provider}/${acc.id}`}
+                                          className={`account-chip ${on ? 'on' : ''}`}
+                                          onClick={() => toggleTarget(target)}
+                                        >
+                                          <span>{acc.name}</span>
+                                          {acc.remoteDirect && (
+                                            <small>{localize(t, '直连', '直連', 'direct')}</small>
+                                          )}
+                                        </button>
+                                      );
+                                    })
+                                  : activeMembers.flatMap((m) =>
+                                      m.accounts.map((acc) => {
+                                        const target: Target = {
+                                          model: m.modelId,
+                                          ...(m.isGroup ? { isGroup: true } : {}),
+                                          ...(m.effort ? { effort: m.effort } : {}),
+                                          account: acc.id,
+                                          accountName: acc.name,
+                                          ...(acc.remotePeer ? { remotePeer: acc.remotePeer } : {}),
+                                          ...(acc.remoteDirect ? { remoteDirect: true } : {}),
+                                        };
+                                        const on = selectedKeys.has(targetKey(target));
+                                        return (
+                                          <button
+                                            type="button"
+                                            key={`${m.modelId}/${acc.provider}/${acc.id}`}
+                                            className={`account-chip ${on ? 'on' : ''}`}
+                                            onClick={() => toggleTarget(target)}
+                                          >
+                                            <span>
+                                              {m.name} · {acc.name}
+                                            </span>
+                                            {acc.remoteDirect && (
+                                              <small>{localize(t, '直连', '直連', 'direct')}</small>
+                                            )}
+                                          </button>
+                                        );
+                                      }),
+                                    )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    ) : (
+                      <div className="empty-state">
+                        <List size={26} />
+                        <p>{localize(t, '没有匹配的路由组', '沒有符合的路由組', 'No matching routing groups')}</p>
+                      </div>
+                    )
+                  ) : filtered.length ? (
+                    filtered.map((m) => {
+                      const provAccounts = accountsByProvider.get(m.provider) || [];
+                      const isChecked = selectedModelIds.has(m.id);
+                      const pinnedCount = selected.filter(
+                        (item) => item.model === m.id && item.account,
+                      ).length;
+                      const isOpen = !!openAccounts[m.id];
+                      return (
+                        <div className="model-item" key={m.id}>
+                          <div
+                            className={`row model model-row ${isChecked || pinnedCount > 0 ? 'selected' : ''}`}
+                          >
+                            <label className="model-check-label">
+                              <input
+                                type="checkbox"
+                                aria-label={`${m.name} · ${m.id}`}
+                                checked={isChecked}
+                                disabled={selected.length >= MAX_TARGETS && !isChecked}
+                                onChange={() => toggleTarget({ model: m.id })}
+                              />
+                              <span className="who model-name">
+                                <strong className="name">{m.name}</strong>
+                                {m.id !== m.name && <small className="sub">{m.id}</small>}
+                              </span>
+                            </label>
+                            {provAccounts.length > 0 && (
+                              <button
+                                type="button"
+                                className={`ghost-button mini-button ${pinnedCount > 0 ? 'active' : ''}`}
+                                aria-expanded={isOpen}
+                                onClick={() => toggleAccountsOpen(m.id)}
+                              >
+                                {pinnedCount > 0 ? `${pinnedCount}/` : ''}
+                                {provAccounts.length}
+                                {localize(t, '号', '號', ' accts')}{' '}
+                                <CaretDown size={11} className={isOpen ? 'rotate' : ''} />
+                              </button>
+                            )}
+                            <span className="model-endpoint">
+                              {m.nativeEndpoints?.[0]?.replace('/v1/', '') || 'chat'}
+                            </span>
+                          </div>
+                          {isOpen && provAccounts.length > 0 && (
+                            <div className="account-drawer">
+                              <button
+                                type="button"
+                                className="account-chip action"
+                                onClick={() =>
+                                  addTargets(
+                                    provAccounts.map((acc) => ({
+                                      model: m.id,
+                                      account: acc.id,
+                                      accountName: acc.name,
+                                      ...(acc.remotePeer ? { remotePeer: acc.remotePeer } : {}),
+                                      ...(acc.remoteDirect ? { remoteDirect: true } : {}),
+                                    })),
+                                  )
+                                }
+                              >
+                                {localize(t, '全选账号', '全選帳號', 'All accounts')}
+                              </button>
+                              {provAccounts.map((acc) => {
+                                const target: Target = {
+                                  model: m.id,
+                                  account: acc.id,
+                                  accountName: acc.name,
+                                  ...(acc.remotePeer ? { remotePeer: acc.remotePeer } : {}),
+                                  ...(acc.remoteDirect ? { remoteDirect: true } : {}),
+                                };
+                                const on = selectedKeys.has(targetKey(target));
+                                return (
+                                  <button
+                                    type="button"
+                                    key={`${acc.provider}/${acc.id}`}
+                                    className={`account-chip ${on ? 'on' : ''}`}
+                                    onClick={() => toggleTarget(target)}
+                                  >
+                                    <span>{acc.name}</span>
+                                    {acc.remoteDirect && (
+                                      <small>{localize(t, '直连', '直連', 'direct')}</small>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
                   ) : (
                     <div className="empty-state">
                       <List size={26} />
@@ -945,6 +1385,25 @@ function App() {
                     <i />
                   </button>
                 </div>
+                <label>
+                  {localize(t, '样本不足自动重测', '樣本不足自動重測', 'Auto-retry insufficient samples')}
+                  <AppMenu
+                    label={localize(
+                      t,
+                      '样本不足自动重测',
+                      '樣本不足自動重測',
+                      'Auto-retry insufficient samples',
+                    )}
+                    value={config.maxRetries}
+                    options={[
+                      { value: '0', label: localize(t, '不自动重测', '不自動重測', 'Off (0)') },
+                      { value: '1', label: localize(t, '最多重测 1 次', '最多重測 1 次', 'Up to 1 retry') },
+                      { value: '2', label: localize(t, '最多重测 2 次', '最多重測 2 次', 'Up to 2 retries') },
+                      { value: '3', label: localize(t, '最多重测 3 次', '最多重測 3 次', 'Up to 3 retries') },
+                    ]}
+                    onChange={(value) => setField('maxRetries', value)}
+                  />
+                </label>
                 <button
                   className="advanced-toggle"
                   aria-expanded={showAdvanced}
@@ -1043,8 +1502,8 @@ function App() {
                         <input
                           type="number"
                           min="1"
-                          max="3"
-                          aria-invalid={!integerInRange(config.targetParallel, 1, 3)}
+                          max="32"
+                          aria-invalid={!integerInRange(config.targetParallel, 1, 32)}
                           value={config.targetParallel}
                           onChange={(e) => setField('targetParallel', e.target.value)}
                         />
@@ -1076,9 +1535,9 @@ function App() {
                       <p className="muted-line" role="alert">
                         {localize(
                           t,
-                          '并行数须为 1–3 的整数，超时须为 10–900 的整数秒。',
-                          '並行數須為 1–3 的整數，逾時須為 10–900 的整數秒。',
-                          'Parallelism must be an integer from 1–3; deadline must be 10–900 whole seconds.',
+                          '模型并行须为 1–32，样本并行须为 1–3，超时须为 10–900 秒。',
+                          '模型並行須為 1–32，樣本並行須為 1–3，逾時須為 10–900 秒。',
+                          'Model parallelism must be 1–32; sample parallelism 1–3; deadline 10–900 seconds.',
                         )}
                       </p>
                     )}
@@ -1113,6 +1572,8 @@ function App() {
                 expanded={expanded}
                 setExpanded={setExpanded}
                 onCancel={() => cancel(job.id)}
+                onCancelTarget={(targetId) => cancelTarget(job.id, targetId)}
+                onRetryFailed={() => retryFailedFromJob(job)}
                 onDownload={() => download(job.id)}
               />
             )}
@@ -1129,6 +1590,8 @@ function JobView({
   expanded,
   setExpanded,
   onCancel,
+  onCancelTarget,
+  onRetryFailed,
   onDownload,
 }: {
   job: Job;
@@ -1136,6 +1599,8 @@ function JobView({
   expanded: string | null;
   setExpanded: (x: string | null) => void;
   onCancel: () => void;
+  onCancelTarget?: (targetId: string) => void;
+  onRetryFailed?: () => void;
   onDownload: () => void;
 }) {
   const [showExport, setShowExport] = useState(false);
@@ -1144,6 +1609,13 @@ function JobView({
   const exportArea = useRef<HTMLTextAreaElement>(null);
   const total = job.results.length || job.config.targets.length;
   const done = job.results.filter((r) => r.state === 'completed').length;
+  const retryableCount = job.results.filter(
+    (r) =>
+      r.state === 'failed' ||
+      r.state === 'cancelled' ||
+      r.analysis?.decision === 'partial' ||
+      r.analysis?.decision === 'unscorable',
+  ).length;
   const finishedSamples = job.results
     .flatMap((r) => r.samples)
     .filter((s) => !['queued', 'waiting', 'streaming'].includes(s.state)).length;
@@ -1185,17 +1657,30 @@ function JobView({
               {t.cancel}
             </button>
           ) : (
-            <button
-              className="ghost-button"
-              onClick={() => {
-                setCopied(false);
-                setManualCopy(false);
-                setShowExport(true);
-              }}
-            >
-              <DownloadSimple size={16} />
-              {t.export}
-            </button>
+            <>
+              {onRetryFailed && retryableCount > 0 && (
+                <button className="ghost-button" onClick={onRetryFailed}>
+                  <ArrowClockwise size={15} />
+                  {localize(
+                    t,
+                    `重测异常项 (${retryableCount})`,
+                    `重測異常項 (${retryableCount})`,
+                    `Retry incomplete (${retryableCount})`,
+                  )}
+                </button>
+              )}
+              <button
+                className="ghost-button"
+                onClick={() => {
+                  setCopied(false);
+                  setManualCopy(false);
+                  setShowExport(true);
+                }}
+              >
+                <DownloadSimple size={16} />
+                {t.export}
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -1266,6 +1751,11 @@ function JobView({
           t={t}
           expanded={expanded === r.id}
           toggle={() => setExpanded(expanded === r.id ? null : r.id)}
+          onCancel={
+            onCancelTarget && ['queued', 'running'].includes(job.state) && ['queued', 'running'].includes(r.state)
+              ? () => onCancelTarget(r.id)
+              : undefined
+          }
         />
       ))}
       {showExport && (
@@ -1324,49 +1814,70 @@ function ResultRow({
   t,
   expanded,
   toggle,
+  onCancel,
 }: {
   r: TargetResult;
   demo?: boolean;
   t: Text;
   expanded: boolean;
   toggle: () => void;
+  onCancel?: () => void;
 }) {
   const [showSamples, setShowSamples] = useState(false);
   const analysis = r.analysis;
   const candidates = analysis?.results || [];
   const decision = analysis?.decision;
+  const directPeer = r.provenance.find((p) => p?.directPeer)?.directPeer || (r.target.remoteDirect ? r.target.remotePeer : undefined);
   return (
     <div className={`result-card ${r.state}`}>
-      <button
-        className="result-summary"
-        aria-expanded={expanded}
-        aria-controls={`result-${r.id}`}
-        onClick={toggle}
-      >
-        <span className="result-icon">
-          {r.state === 'completed' ? (
-            <CheckCircle size={20} />
-          ) : r.state === 'failed' ? (
-            <WarningCircle size={20} />
-          ) : (
-            <CircleNotch size={20} className={r.state === 'running' ? 'spin' : ''} />
-          )}
-        </span>
-        <span className="result-model">
-          <strong>{r.target.model}</strong>
-          <small>
-            {r.target.account ? `${r.target.accountName || r.target.account} · ` : ''}
-            {r.api} · {stateLabel(t, r.state)}
-          </small>
-        </span>
-        <span className="result-label">
-          {analysis?.prediction_name || (decision ? stateLabel(t, decision) : '—')}
-          {analysis?.prediction_name && decision && !demo && (
-            <small>{stateLabel(t, decision)}</small>
-          )}
-        </span>
-        <CaretDown size={17} className={expanded ? 'rotate' : ''} />
-      </button>
+      <div className="result-summary-wrap">
+        <button
+          className="result-summary"
+          aria-expanded={expanded}
+          aria-controls={`result-${r.id}`}
+          onClick={toggle}
+        >
+          <span className="result-icon">
+            {r.state === 'completed' ? (
+              <CheckCircle size={20} />
+            ) : r.state === 'failed' ? (
+              <WarningCircle size={20} />
+            ) : (
+              <CircleNotch size={20} className={r.state === 'running' ? 'spin' : ''} />
+            )}
+          </span>
+          <span className="result-model">
+            <strong>{r.target.model}</strong>
+            <small>
+              {r.target.account ? `${r.target.accountName || r.target.account}` : ''}
+              {directPeer ? ` (${localize(t, `直连 ${directPeer}`, `直連 ${directPeer}`, `direct ${directPeer}`)})` : ''}
+              {r.target.account ? ' · ' : ''}
+              {r.target.isGroup ? `${localize(t, '路由组', '路由組', 'Group')} · ` : ''}
+              {r.target.effort ? `${r.target.effort} · ` : ''}
+              {r.api} · {stateLabel(t, r.state)}
+              {r.retries ? ` · ${localize(t, `重测 ${r.retries} 次`, `重測 ${r.retries} 次`, `${r.retries} retries`)}` : ''}
+            </small>
+          </span>
+          <span className="result-label">
+            {analysis?.prediction_name || (decision ? stateLabel(t, decision) : '—')}
+            {analysis?.prediction_name && decision && !demo && (
+              <small>{stateLabel(t, decision)}</small>
+            )}
+          </span>
+          <CaretDown size={17} className={expanded ? 'rotate' : ''} />
+        </button>
+        {onCancel && (
+          <button
+            type="button"
+            className="icon icon-button danger-icon result-cancel-btn"
+            title={localize(t, '取消该目标', '取消此目標', 'Cancel target')}
+            aria-label={`${localize(t, '取消', '取消', 'Cancel')} ${r.target.model}`}
+            onClick={onCancel}
+          >
+            <Stop size={15} />
+          </button>
+        )}
+      </div>
       {expanded && (
         <div className="result-body" id={`result-${r.id}`}>
           <div className="candidate-head">
@@ -1439,6 +1950,7 @@ function ResultRow({
                 <code>
                   {r.provenance[i]?.model ||
                     localize(t, '路由待确认', '路由待確認', 'Route unverified')}
+                  {r.provenance[i]?.account ? ` · ${r.provenance[i].account}` : ''}
                 </code>
                 {r.provenance[i]?.mismatch && (
                   <em>{localize(t, '实际路由已变化', '實際路由已變更', 'Route changed')}</em>
@@ -1465,12 +1977,16 @@ function History({
   history,
   t,
   onCancel,
+  onCancelTarget,
+  onRetryFailed,
   onDownload,
   onDelete,
 }: {
   history: Job[];
   t: Text;
   onCancel: (id: string) => void;
+  onCancelTarget: (jobId: string, targetId: string) => void;
+  onRetryFailed: (job: Job) => void;
   onDownload: (id: string) => void;
   onDelete: (id: string) => void;
 }) {
@@ -1530,6 +2046,8 @@ function History({
                     expanded={expanded}
                     setExpanded={setExpanded}
                     onCancel={() => onCancel(j.id)}
+                    onCancelTarget={(targetId) => onCancelTarget(j.id, targetId)}
+                    onRetryFailed={() => onRetryFailed(j)}
                     onDownload={() => onDownload(j.id)}
                   />
                 </div>
@@ -1552,7 +2070,11 @@ function About({ t, boot }: { t: Text; boot: Bootstrap | null }) {
   const [copyFailed, setCopyFailed] = useState('');
   const links = [
     {
-      label: localize(t, '项目仓库', '專案儲存庫', 'Project repository'),
+      label: localize(t, '当前 Fork 仓库', '目前 Fork 儲存庫', 'Fork repository'),
+      url: 'https://github.com/huige233/magpie-fingerprint',
+    },
+    {
+      label: localize(t, '上游插件仓库', '上游外掛儲存庫', 'Upstream plugin repository'),
       url: 'https://github.com/KaranocaVe/magpie-fingerprint',
     },
     {

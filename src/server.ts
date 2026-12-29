@@ -30,6 +30,7 @@ import type {
   Job,
   Model,
   Provenance,
+  RoutingGroup,
   TargetResult,
   RunRequest,
 } from './types';
@@ -55,10 +56,11 @@ type SampleTicket = {
 
 export async function startServer(input: Options = {}) {
   const opt = options(input);
-  const gateway = new Gateway(opt.gateway, opt.apiKey);
+  const gateway = new Gateway(opt.gateway, opt.apiKey, opt.configDir);
   const store = new Store(join(opt.dataDir, opt.demo ? 'demo-jobs' : 'jobs'));
   const token = randomBytes(32).toString('hex');
   const active = new Map<string, AbortController>();
+  const activeTargets = new Map<string, Map<string, AbortController>>();
   const tickets = new Map<string, SampleTicket>();
   const listeners = new Map<string, Set<(job: Job) => void>>();
   const cachePath = join(opt.dataDir, 'reference.bin');
@@ -182,12 +184,17 @@ export async function startServer(input: Options = {}) {
     );
     return { state: cached ? ('cached' as const) : ('missing' as const) };
   }
-  async function catalog(): Promise<{ models: Model[]; accounts: Account[]; error?: string }> {
-    if (opt.demo) return { models: demoModels, accounts: [] };
+  async function catalog(): Promise<{
+    models: Model[];
+    groups: RoutingGroup[];
+    accounts: Account[];
+    error?: string;
+  }> {
+    if (opt.demo) return { models: demoModels, groups: [], accounts: [] };
     try {
       return await gateway.catalog();
     } catch (e) {
-      return { models: [], accounts: [], error: gateway.redact(e) };
+      return { models: [], groups: [], accounts: [], error: gateway.redact(e) };
     }
   }
   // The SDK talks only to this private, one-shot, job-bound transport. It is
@@ -213,16 +220,22 @@ export async function startServer(input: Options = {}) {
       if (!equal(key, ticket.secret)) return new Response('Unauthorized', { status: 401 });
       ticket.used = true;
       const { job, result, index, controller } = ticket;
+      const directPeer =
+        result.target.account && result.target.remoteDirect && result.target.remotePeer
+          ? gateway.getRemotePeer(result.target.remotePeer)
+          : undefined;
       const provenance: Provenance = {
         session: `fp-${uuid()}`,
         requestedModel: result.target.model,
+        ...(directPeer ? { directPeer: directPeer.id } : {}),
       };
       result.provenance[index] = provenance;
       let finishing: Promise<void> | undefined;
       const finish = () =>
         (finishing ??= (async () => {
           try {
-            await gateway.route(provenance);
+            await gateway.route(provenance, directPeer);
+            if (result.target.isGroup) provenance.mismatch = false;
             emit(job);
           } finally {
             ticket.finish();
@@ -241,40 +254,68 @@ export async function startServer(input: Options = {}) {
         }[result.api];
         if (match![2] !== expected) throw new Error('Sample protocol does not match its job.');
         const startedAt = Date.now();
+        const forwardModel =
+          directPeer && result.target.model.startsWith(`${directPeer.id}/`)
+            ? result.target.model.slice(directPeer.id.length + 1)
+            : result.target.model;
+        const forwardPayload =
+          directPeer && forwardModel !== body.model
+            ? JSON.stringify({ ...body, model: forwardModel })
+            : payload;
         const headers = new Headers(
-          gateway.headers({
-            'X-Magpie-Session': provenance.session,
-            ...(result.target.account
-              ? { 'X-Magpie-Account': accountHeader(result.target.account) }
-              : {}),
-          }),
+          directPeer
+            ? {
+                'content-type': 'application/json',
+                authorization: `Bearer ${directPeer.key}`,
+                'X-Magpie-Session': provenance.session,
+                ...(result.target.account
+                  ? { 'X-Magpie-Account': accountHeader(result.target.account) }
+                  : {}),
+              }
+            : gateway.headers({
+                'X-Magpie-Session': provenance.session,
+                ...(result.target.account
+                  ? { 'X-Magpie-Account': accountHeader(result.target.account) }
+                  : {}),
+              }),
         );
         for (const name of ['anthropic-version', 'anthropic-beta', 'accept']) {
           const value = req.headers.get(name);
           if (value) headers.set(name, value);
         }
         for (const [name, value] of Object.entries(ticket.headers)) headers.set(name, value);
-        const upstream = await fetch(`${gateway.url}/v1/${expected}`, {
+        const upstreamBase = directPeer ? directPeer.baseUrl : gateway.url;
+        const upstream = await fetch(`${upstreamBase}/v1/${expected}`, {
           method: 'POST',
           headers,
-          body: payload,
+          body: forwardPayload,
           signal: controller.signal,
           redirect: 'error',
           timeout: false,
         });
         provenance.provider = decodeHeaderValue(upstream.headers.get('X-Magpie-Provider'));
         provenance.model = decodeHeaderValue(upstream.headers.get('X-Magpie-Model'));
-        provenance.mismatch = !!(
-          (provenance.model && provenance.model !== result.target.model) ||
-          (provenance.provider && provenance.provider !== result.target.model.split('/')[0])
-        );
+        provenance.account =
+          decodeHeaderValue(upstream.headers.get('X-Magpie-Account')) || result.target.account;
+        if (result.target.isGroup) {
+          provenance.mismatch = false;
+        } else {
+          const expectedModel = directPeer ? forwardModel : result.target.model;
+          const expectedProvider = expectedModel.split('/')[0];
+          provenance.mismatch = !!(
+            (provenance.model &&
+              provenance.model !== expectedModel &&
+              provenance.model !== result.target.model) ||
+            (provenance.provider && provenance.provider !== expectedProvider)
+          );
+        }
         if (!upstream.ok || !upstream.body) {
           await upstream.body?.cancel();
           await finish();
           return json(
             {
               error: {
-                message: `Magpie returned HTTP ${upstream.status}. Inspect Magpie's request log for details.`,
+                message: `${directPeer ? `Remote Magpie (${directPeer.id})` : 'Magpie'} returned HTTP ${upstream.status}. Inspect Magpie's request log for details.`,
               },
             },
             upstream.ok ? 502 : upstream.status,
@@ -292,6 +333,10 @@ export async function startServer(input: Options = {}) {
               })
             : upstream.body;
         const reader = responseBody.getReader();
+        const onAbort = () => {
+          void reader.cancel().catch(() => {});
+        };
+        controller.signal.addEventListener('abort', onAbort, { once: true });
         let lastEmit = 0;
         const decoder = new TextDecoder();
         const recordChunk = (bytes: Uint8Array) => {
@@ -334,6 +379,7 @@ export async function startServer(input: Options = {}) {
               const chunk = await reader.read();
               if (chunk.done) {
                 ended = true;
+                controller.signal.removeEventListener('abort', onAbort);
                 await finish();
                 out.close();
               } else {
@@ -341,6 +387,7 @@ export async function startServer(input: Options = {}) {
                 out.enqueue(chunk.value);
               }
             } catch (e) {
+              controller.signal.removeEventListener('abort', onAbort);
               await reader.cancel().catch(() => {});
               if (!ended) {
                 ended = true;
@@ -350,6 +397,7 @@ export async function startServer(input: Options = {}) {
             }
           },
           async cancel() {
+            controller.signal.removeEventListener('abort', onAbort);
             if (!ended) {
               ended = true;
               await reader.cancel().catch(() => {});
@@ -382,6 +430,18 @@ export async function startServer(input: Options = {}) {
   async function launch(job: Job, engine?: Detector, headers: Record<string, string> = {}) {
     const controller = new AbortController();
     active.set(job.id, controller);
+    const targetControllers = new Map<string, AbortController>();
+    for (const r of job.results) targetControllers.set(r.id, new AbortController());
+    activeTargets.set(job.id, targetControllers);
+    controller.signal.addEventListener(
+      'abort',
+      () => {
+        for (const tc of targetControllers.values()) {
+          if (!tc.signal.aborted) tc.abort(controller.signal.reason);
+        }
+      },
+      { once: true },
+    );
     const timer = setTimeout(
       () => controller.abort(new Error('Job deadline exceeded')),
       job.config.deadlineSeconds * 1000,
@@ -392,9 +452,16 @@ export async function startServer(input: Options = {}) {
         job.state = 'running';
         await persist(job);
         for (const r of job.results) {
+          const tc = targetControllers.get(r.id) ?? controller;
+          if (tc.signal.aborted) {
+            r.state = 'cancelled';
+            r.analysis = null;
+            await persist(job);
+            continue;
+          }
           r.state = 'running';
           for (let i = 0; i < 3; i++) {
-            if (controller.signal.aborted) break;
+            if (tc.signal.aborted) break;
             r.samples[i] = {
               state: 'streaming',
               text: '',
@@ -408,6 +475,7 @@ export async function startServer(input: Options = {}) {
             };
             emit(job);
             await Bun.sleep(350);
+            if (tc.signal.aborted) break;
             r.samples[i] = {
               ...r.samples[i],
               state: 'complete',
@@ -423,18 +491,22 @@ export async function startServer(input: Options = {}) {
             };
             emit(job);
           }
-          r.state = controller.signal.aborted ? 'cancelled' : 'completed';
-          r.analysis = controller.signal.aborted ? null : demoAnalysis(r.target.model);
+          r.state = tc.signal.aborted ? 'cancelled' : 'completed';
+          r.analysis = tc.signal.aborted ? null : demoAnalysis(r.target.model);
           await persist(job);
           if (controller.signal.aborted) break;
         }
-        job.state = controller.signal.aborted ? 'cancelled' : 'completed';
+        job.state =
+          controller.signal.aborted || job.results.every((r) => r.state === 'cancelled')
+            ? 'cancelled'
+            : 'completed';
         job.finishedAt = new Date().toISOString();
       } else {
         if (!engine) throw new Error('Reference data is not loaded.');
         await runJob(job, {
           detector: engine,
           signal: controller.signal,
+          targetSignal: (result) => (targetControllers.get(result.id) ?? controller).signal,
           sampleEndpoint: (result, index) => {
             const id = uuid();
             let finish!: () => void;
@@ -446,7 +518,7 @@ export async function startServer(input: Options = {}) {
               result,
               index,
               secret: randomBytes(32).toString('hex'),
-              controller,
+              controller: targetControllers.get(result.id) ?? controller,
               used: false,
               done,
               finish,
@@ -459,9 +531,9 @@ export async function startServer(input: Options = {}) {
             };
           },
           afterSample: async (result, index) => {
-            const entry = [...tickets.values()].find(
-              (t) => t.job === job && t.result === result && t.index === index,
-            );
+            const entry = [...tickets.values()]
+              .reverse()
+              .find((t) => t.job === job && t.result === result && t.index === index);
             if (entry?.used) await Promise.race([entry.done, Bun.sleep(3500)]);
           },
           onUpdate: () => persist(job),
@@ -474,6 +546,7 @@ export async function startServer(input: Options = {}) {
     } finally {
       clearTimeout(timer);
       active.delete(job.id);
+      activeTargets.delete(job.id);
       if (controller.signal.aborted && !job.error)
         job.error = errorText(controller.signal.reason || 'Cancelled');
       for (const [id, t] of tickets)
@@ -532,11 +605,12 @@ export async function startServer(input: Options = {}) {
           if (api) {
             const path = url.pathname;
             if (path === '/api/bootstrap' && req.method === 'GET') {
-              const { models, accounts, error } = await catalog();
+              const { models, groups, accounts, error } = await catalog();
               response = json({
                 version: VERSION,
                 demo: opt.demo,
                 models,
+                groups,
                 accounts,
                 jobs: store.list(),
                 bank: bankInfo(),
@@ -551,11 +625,15 @@ export async function startServer(input: Options = {}) {
                 },
               });
             } else if (path === '/api/models' && req.method === 'GET') {
-              const { models, accounts } = await catalog();
-              response = json({ models, accounts });
+              const { models, groups, accounts } = await catalog();
+              response = json({ models, groups, accounts });
             } else if (path === '/api/jobs' && req.method === 'GET') response = json(store.list());
             else if (path === '/api/jobs' && req.method === 'POST') {
-              if (active.size || creatingJob)
+              const hasRunning = [...active.keys()].some((id) => {
+                const existing = store.jobs.get(id);
+                return !existing || !isTerminal(existing);
+              });
+              if (hasRunning || creatingJob)
                 return json({ error: 'A detection batch is already running.' }, 409, cors);
               creatingJob = true;
               try {
@@ -573,10 +651,10 @@ export async function startServer(input: Options = {}) {
                 const text = await boundedText(req, 16384);
                 const config = JSON.parse(text) as RunRequest;
                 const headers = requestHeaders(config.headers);
-                const { models, accounts, error } = await catalog();
+                const { models, groups, accounts, error } = await catalog();
                 if (error !== undefined) return json({ error }, 503, cors);
                 // Validate targets against the fresh catalog before any reference download or sampling.
-                const job = createJob(config, models, '', accounts);
+                const job = createJob(config, models, '', accounts, groups);
                 if (Object.keys(headers).length) job.config.headerNames = Object.keys(headers);
                 await checkBankUpdate('run');
                 const engine = detector;
@@ -626,6 +704,15 @@ export async function startServer(input: Options = {}) {
                 error ? 503 : 200,
               );
             } else {
+              const tm = path.match(/^\/api\/jobs\/([\w-]+)\/targets\/([\w-]+)\/cancel$/);
+              if (tm && req.method === 'POST') {
+                const job = store.jobs.get(tm[1]);
+                if (!job) return json({ error: 'Job not found' }, 404, cors);
+                const targetController = activeTargets.get(job.id)?.get(tm[2]);
+                if (!targetController) return json({ error: 'Target not found' }, 404, cors);
+                targetController.abort(new Error('Cancelled by user'));
+                response = json(job);
+              } else {
               const m = path.match(/^\/api\/jobs\/([\w-]+)(?:\/(cancel|events|export))?$/);
               const job = m ? store.jobs.get(m[1]) : undefined;
               if (!job) return json({ error: 'Job not found' }, 404, cors);
@@ -714,6 +801,7 @@ export async function startServer(input: Options = {}) {
                 await store.remove(job.id);
                 response = json({ ok: true });
               } else response = json({ error: 'Method not allowed' }, 405);
+              }
             }
             for (const [k, v] of Object.entries(cors)) response.headers.set(k, v);
             return response;

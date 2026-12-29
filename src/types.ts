@@ -11,6 +11,41 @@ export interface Account {
   id: string;
   name: string;
   provider: string;
+  pin?: string;
+  remote?: boolean;
+  remotePeer?: string;
+  remoteDirect?: boolean;
+}
+export interface GroupMember {
+  raw: string;
+  modelId: string;
+  name: string;
+  provider: string;
+  effort: string;
+  served: boolean;
+  isGroup: boolean;
+  efforts: string[];
+  nativeEndpoints: string[];
+  cards: string[];
+  accounts: Account[];
+  reason?: string;
+}
+export interface RoutingGroup {
+  id: string;
+  modelId: string;
+  kind: 'local' | 'remote';
+  name: string;
+  provider: string;
+  note?: string;
+  routing: string;
+  served: boolean;
+  efforts: string[];
+  nativeEndpoints: string[];
+  cards: string[];
+  accounts: Account[];
+  members: GroupMember[];
+  activeMemberCount: number;
+  totalMemberCount: number;
 }
 export interface Target {
   model: string;
@@ -18,6 +53,14 @@ export interface Target {
   account?: string;
   /** Its name as the page listed it, when the catalog had it. */
   accountName?: string;
+  /** True when intentionally probing a Magpie routing group entry directly. */
+  isGroup?: boolean;
+  /** Optional per-target reasoning effort override (e.g. from a routing group member spec). */
+  effort?: string;
+  /** Remote Magpie peer ID when direct remote-account pinning is active. */
+  remotePeer?: string;
+  /** True when a pinned remote-magpie account will be routed directly to its peer. */
+  remoteDirect?: boolean;
 }
 export interface RunConfig {
   targets: Target[];
@@ -31,6 +74,8 @@ export interface RunConfig {
   targetParallel: number;
   sampleParallel: number;
   deadlineSeconds: number;
+  /** Maximum automatic retries per challenge round when a sample fails or has insufficient numbers (0–3). */
+  maxRetries?: number;
   /** History records names only; header values stay in the active run. */
   headerNames?: string[];
 }
@@ -40,6 +85,8 @@ export interface Provenance {
   requestedModel: string;
   provider?: string;
   model?: string;
+  account?: string;
+  directPeer?: string;
   route?: unknown;
   routeError?: string;
   mismatch?: boolean;
@@ -54,6 +101,7 @@ export interface TargetResult {
   provenance: Provenance[];
   analysis: Analysis | null;
   error: string | null;
+  retries?: number;
 }
 export interface Job {
   id: string;
@@ -73,6 +121,7 @@ export interface Bootstrap {
   version: string;
   demo: boolean;
   models: Model[];
+  groups?: RoutingGroup[];
   accounts: Account[];
   jobs: Job[];
   bank: { builtAt: string; modelCount?: number } | null;
